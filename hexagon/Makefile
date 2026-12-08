@@ -12,7 +12,13 @@ HEXAGON_TOOL_VER ?= 8.8.06
 HEXAGON_ARCH    ?= v73
 
 TOOLS := $(HEXAGON_SDK_ROOT)/tools/HEXAGON_Tools/$(HEXAGON_TOOL_VER)/Tools/bin
-CC    ?= $(TOOLS)/hexagon-clang
+
+# `CC` is predefined by GNU Make as "cc", so `CC ?= ...` would never apply and
+# the host compiler would be used (it rejects -G0/-mvXX). Only replace Make's
+# built-in default; command-line and environment overrides still win.
+ifeq ($(origin CC),default)
+CC := $(TOOLS)/hexagon-clang
+endif
 
 SDK_INCS := -I$(HEXAGON_SDK_ROOT)/incs \
             -I$(HEXAGON_SDK_ROOT)/incs/stddef
@@ -35,6 +41,10 @@ HOST_CC ?= cc
 all: $(TARGET)
 
 $(TARGET): $(SRC) $(HDR)
+	@test -x "$(CC)" || { \
+	  echo "error: Hexagon compiler not found: $(CC)" >&2; \
+	  echo "  set HEXAGON_SDK_ROOT and HEXAGON_TOOL_VER, or CC=/path/to/hexagon-clang" >&2; \
+	  exit 1; }
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC)
 
 # Run the same matvec kernels on the host to validate the packing math.

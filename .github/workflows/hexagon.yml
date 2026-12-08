@@ -7,9 +7,17 @@
 # Provide the SDK in one of these ways:
 #   * repository variable HEXAGON_SDK_ROOT  -> self-hosted runner with the SDK
 #     already installed (recommended if you have a permanent Linux machine);
-#   * repository secret   HEXAGON_SDK_URL   -> URL to an SDK .zip / .tar.* file;
-#   * workflow input      sdk_url           -> one-off URL.
+#   * repository secret or variable HEXAGON_SDK_URL -> direct URL to an SDK
+#     .zip / .tar.* file (GitHub Release asset, S3 presigned URL, ...);
+#   * workflow input sdk_url -> one-off URL.
+# The sdk_url input defaults to the snapdragon-toolchain repack (~708 MB), so a
+# manual dispatch works with no extra configuration.
 # Optional secret HEXAGON_SDK_TOKEN adds a Bearer token for private downloads.
+# Optional variable HEXAGON_SDK_SHA256 pins the archive (recommended for the
+# third-party repack; the job prints the hash when the variable is unset).
+#
+# The URL must serve the archive itself. Qualcomm's software-center links
+# redirect to a login/EULA page; those are detected and rejected below.
 #
 # Output artifact: libchat_runtime_hexagon-<arch>.so (+ .sha256).
 # Push it to the device and point ADSP_LIBRARY_PATH at its directory; see
@@ -32,14 +40,16 @@ on:
         description: "Runner label (a self-hosted label for a preinstalled SDK)"
         default: ubuntu-latest
       sdk_url:
-        description: "One-off Hexagon SDK archive URL (optional)"
+        description: "Hexagon SDK archive URL (default: snapdragon-toolchain repack)"
         required: false
+        default: "https://github.com/snapdragon-toolchain/hexagon-sdk/releases/download/v6.7.0.0/hexagon-sdk-v6.7.0.0-amd64-lnx.tar.xz"
       sdk_cache_key:
         description: "Bump this to invalidate the cached SDK"
         default: "1"
   push:
     branches: [main, master]
     paths:
+      - "hexagon/**"
       - "hexagon/**"
       - ".github/workflows/hexagon.yml"
   # pull_request is intentionally omitted: secrets are not exposed to forks.
@@ -57,25 +67,50 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Locate DSP sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d hexagon ]; then dir=hexagon
+          elif [ -d hexagon ]; then dir=hexagon
+          else echo "::error::DSP sources not found (expected hexagon or hexagon)"; exit 1
+          fi
+          echo "HEXAGON_DIR=$dir" >> "$GITHUB_ENV"
+          echo "Using $dir"
       - name: Run Q4/INT16 packing tests on the host
-        run: make -C hexagon test
+        run: make -C "$HEXAGON_DIR" test
 
   skeleton:
     name: Build DSP skeleton (${{ inputs.arch || 'v68' }})
     needs: kernel-tests
     # Pushes only build the skeleton when a self-hosted SDK is configured;
     # otherwise the kernel tests above still run and nothing fails noisily.
-    if: ${{ github.event_name == 'workflow_dispatch' || vars.HEXAGON_SDK_ROOT != '' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.HEXAGON_SDK_ROOT != '' || vars.HEXAGON_SDK_URL != '' }}
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     env:
       HEXAGON_ARCH: ${{ inputs.arch || 'v68' }}
       HEXAGON_TOOL_VER: ${{ inputs.tool_ver || 'auto' }}
-      SDK_URL: ${{ inputs.sdk_url || secrets.HEXAGON_SDK_URL }}
+      INPUT_SDK_URL: ${{ inputs.sdk_url }}
+      SECRET_SDK_URL: ${{ secrets.HEXAGON_SDK_URL }}
+      VAR_SDK_URL: ${{ vars.HEXAGON_SDK_URL }}
+      SDK_URL: ${{ inputs.sdk_url || secrets.HEXAGON_SDK_URL || vars.HEXAGON_SDK_URL }}
       SDK_TOKEN: ${{ secrets.HEXAGON_SDK_TOKEN }}
+      SDK_SHA256: ${{ vars.HEXAGON_SDK_SHA256 || secrets.HEXAGON_SDK_SHA256 }}
       SDK_CACHE_KEY: ${{ inputs.sdk_cache_key || '1' }}
       HEXAGON_SDK_ROOT: ${{ vars.HEXAGON_SDK_ROOT }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Locate DSP sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d hexagon ]; then dir=hexagon
+          elif [ -d hexagon ]; then dir=hexagon
+          else echo "::error::DSP sources not found (expected hexagon or hexagon)"; exit 1
+          fi
+          echo "HEXAGON_DIR=$dir" >> "$GITHUB_ENV"
+          echo "Using $dir"
 
       - name: Cache Hexagon SDK
         if: ${{ env.HEXAGON_SDK_ROOT == '' }}
@@ -95,29 +130,66 @@ jobs:
           clang=""
           if [ -n "$root" ]; then
             echo "Using preinstalled SDK at $root"
-            clang="$(find "$root/tools/HEXAGON_Tools" -type f -name hexagon-clang -print -quit 2>/dev/null || true)"
+            clang="$(find "$root/tools/HEXAGON_Tools" -name hexagon-clang -print -quit 2>/dev/null || true)"
           else
             # Cache hit?
-            clang="$(find "$work" -type f -name hexagon-clang -print -quit 2>/dev/null || true)"
+            clang="$(find "$work" -name hexagon-clang -print -quit 2>/dev/null || true)"
             if [ -z "$clang" ]; then
               if [ -z "${SDK_URL:-}" ]; then
-                echo "::error::Hexagon SDK not found. Set the HEXAGON_SDK_URL secret, pass sdk_url, or set the HEXAGON_SDK_ROOT repository variable (self-hosted runner)."
+                {
+                  echo "### Hexagon SDK not found"
+                  echo ""
+                  echo "| Source | Status |"
+                  echo "| --- | --- |"
+                  echo "| input \`sdk_url\` | $( [ -n "${INPUT_SDK_URL:-}" ] && echo set || echo empty ) |"
+                  echo "| secret \`HEXAGON_SDK_URL\` | $( [ -n "${SECRET_SDK_URL:-}" ] && echo set || echo empty ) |"
+                  echo "| variable \`HEXAGON_SDK_URL\` | $( [ -n "${VAR_SDK_URL:-}" ] && echo set || echo empty ) |"
+                  echo "| variable \`HEXAGON_SDK_ROOT\` | ${HEXAGON_SDK_ROOT:-empty} |"
+                  echo ""
+                  echo "GitHub-hosted runners do **not** ship the licensed Hexagon SDK."
+                  echo "Configure one of the three sources above, or set"
+                  echo "\`HEXAGON_SDK_ROOT\` and run on a self-hosted runner."
+                  echo "See \`hexagon/README.md\` (Option C)."
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::No Hexagon SDK source configured (see the job summary for the table)."
                 exit 1
               fi
               archive="$RUNNER_TEMP/hexagon-sdk.download"
-              echo "Downloading SDK from $SDK_URL"
+              rm -f "$archive"   # stale partial from an earlier failed run would break -C -
+              echo "Downloading SDK from $SDK_URL (this can be several GB)"
               if [ -n "${SDK_TOKEN:-}" ]; then
-                curl -fL --retry 3 --retry-delay 5 -H "Authorization: Bearer $SDK_TOKEN" -o "$archive" "$SDK_URL"
+                curl -fL -C - --retry 5 --retry-all-errors --retry-delay 5 \
+                  -H "Authorization: Bearer $SDK_TOKEN" -o "$archive" "$SDK_URL"
               else
-                curl -fL --retry 3 --retry-delay 5 -o "$archive" "$SDK_URL"
+                curl -fL -C - --retry 5 --retry-all-errors --retry-delay 5 \
+                  -o "$archive" "$SDK_URL"
               fi
-              case "$SDK_URL" in
+
+              size="$(wc -c < "$archive")"
+              if [ "$size" -lt 1000000 ]; then
+                echo "Downloaded only $size bytes; first bytes:"
+                head -c 300 "$archive" || true
+                echo
+                echo "::error::The URL did not return the SDK archive (looks like an HTML login/EULA page). Use a direct-download link: GitHub Release asset, S3 presigned URL, or a self-hosted runner with HEXAGON_SDK_ROOT."
+                exit 1
+              fi
+
+              if [ -n "${SDK_SHA256:-}" ]; then
+                echo "Verifying SHA-256 (${SDK_SHA256})"
+                echo "$SDK_SHA256  $archive" | sha256sum -c - \
+                  || { echo "::error::SDK archive checksum mismatch"; exit 1; }
+              else
+                echo "::warning::HEXAGON_SDK_SHA256 not set; skipping archive checksum"
+                sha256sum "$archive"
+              fi
+
+              case "${SDK_URL%%\?*}" in
                 *.zip) unzip -q "$archive" -d "$work" ;;
                 *.tar|*.tar.gz|*.tgz|*.tar.xz|*.txz) tar -xf "$archive" -C "$work" ;;
                 *) echo "::error::Unsupported archive type (use .zip/.tar/.tar.gz/.tgz/.tar.xz)"; exit 1 ;;
               esac
               rm -f "$archive"
-              clang="$(find "$work" -type f -name hexagon-clang -print -quit 2>/dev/null || true)"
+              clang="$(find "$work" -name hexagon-clang -print -quit 2>/dev/null || true)"
             fi
             [ -n "$clang" ] || { echo "::error::hexagon-clang not found in the SDK archive"; exit 1; }
             # <root>/tools/HEXAGON_Tools/<ver>/Tools/bin/hexagon-clang
@@ -126,7 +198,7 @@ jobs:
           fi
 
           if [ "$HEXAGON_TOOL_VER" = "auto" ]; then
-            [ -n "$clang" ] || clang="$(find "$root/tools/HEXAGON_Tools" -type f -name hexagon-clang -print -quit)"
+            [ -n "$clang" ] || clang="$(find "$root/tools/HEXAGON_Tools" -name hexagon-clang -print -quit)"
             ver="$(basename "$(dirname "$(dirname "$(dirname "$clang")")")")"
           else
             ver="$HEXAGON_TOOL_VER"
@@ -141,7 +213,7 @@ jobs:
 
       - name: Build libchat_runtime_hexagon.so
         run: |
-          make -C hexagon \
+          make -C "$HEXAGON_DIR" \
             HEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
             HEXAGON_TOOL_VER="$HEXAGON_TOOL_VER" \
             HEXAGON_ARCH="$HEXAGON_ARCH"
@@ -150,7 +222,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          so=hexagon/libchat_runtime_hexagon.so
+          so="$HEXAGON_DIR/libchat_runtime_hexagon.so"
           file "$so"
           file "$so" | grep -qi hexagon || {
             echo "::error::$so is not a Hexagon ELF"; exit 1;
@@ -159,7 +231,7 @@ jobs:
           # Prefer the SDK's llvm-readelf: some GNU binutils builds cannot
           # decode Hexagon machine headers.
           readelf_bin="$(find "$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/$HEXAGON_TOOL_VER/Tools/bin" \
-            -maxdepth 1 -type f -name '*readelf*' -print -quit 2>/dev/null || true)"
+            -maxdepth 1 -name '*readelf*' -print -quit 2>/dev/null || true)"
           [ -n "$readelf_bin" ] || readelf_bin="$(command -v readelf || true)"
 
           if [ -n "$readelf_bin" ] && hdr="$("$readelf_bin" -h "$so" 2>/dev/null)"; then

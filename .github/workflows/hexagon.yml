@@ -56,7 +56,7 @@ jobs:
     name: Host kernel self-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run Q4/INT16 packing tests on the host
         run: make -C hexagon test
 
@@ -75,11 +75,11 @@ jobs:
       SDK_CACHE_KEY: ${{ inputs.sdk_cache_key || '1' }}
       HEXAGON_SDK_ROOT: ${{ vars.HEXAGON_SDK_ROOT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Cache Hexagon SDK
         if: ${{ env.HEXAGON_SDK_ROOT == '' }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/hexagon-sdk
           key: hexagon-sdk-${{ env.SDK_CACHE_KEY }}-${{ env.HEXAGON_TOOL_VER }}
@@ -180,7 +180,7 @@ jobs:
             | tee "libchat_runtime_hexagon-$HEXAGON_ARCH.so.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libchat_runtime_hexagon-${{ env.HEXAGON_ARCH }}
           path: |

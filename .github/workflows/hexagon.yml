@@ -1,0 +1,190 @@
+# Build the FastRPC DSP skeleton for the `chat_runtime` Hexagon backend.
+#
+# The DSP `.so` is NOT produced by the normal NDK build: it must be
+# compiled for the Hexagon ISA with the vendor toolchain. This workflow uses
+# the Qualcomm Hexagon SDK, which is licensed and not downloadable anonymously.
+#
+# Provide the SDK in one of these ways:
+#   * repository variable HEXAGON_SDK_ROOT  -> self-hosted runner with the SDK
+#     already installed (recommended if you have a permanent Linux machine);
+#   * repository secret   HEXAGON_SDK_URL   -> URL to an SDK .zip / .tar.* file;
+#   * workflow input      sdk_url           -> one-off URL.
+# Optional secret HEXAGON_SDK_TOKEN adds a Bearer token for private downloads.
+#
+# Output artifact: libchat_runtime_hexagon-<arch>.so (+ .sha256).
+# Push it to the device and point ADSP_LIBRARY_PATH at its directory; see
+# hexagon/README.md.
+
+name: Hexagon DSP skeleton
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Hexagon DSP architecture (v68 for SM6375/Holi)"
+        type: choice
+        options: [v68, v69, v73, v75, v79]
+        default: v68
+      tool_ver:
+        description: "HEXAGON_Tools version directory, or 'auto' to detect"
+        default: auto
+      runner:
+        description: "Runner label (a self-hosted label for a preinstalled SDK)"
+        default: ubuntu-latest
+      sdk_url:
+        description: "One-off Hexagon SDK archive URL (optional)"
+        required: false
+      sdk_cache_key:
+        description: "Bump this to invalidate the cached SDK"
+        default: "1"
+  push:
+    branches: [main, master]
+    paths:
+      - "hexagon/**"
+      - ".github/workflows/hexagon.yml"
+  # pull_request is intentionally omitted: secrets are not exposed to forks.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hexagon-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel-tests:
+    name: Host kernel self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Q4/INT16 packing tests on the host
+        run: make -C hexagon test
+
+  skeleton:
+    name: Build DSP skeleton (${{ inputs.arch || 'v68' }})
+    needs: kernel-tests
+    # Pushes only build the skeleton when a self-hosted SDK is configured;
+    # otherwise the kernel tests above still run and nothing fails noisily.
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.HEXAGON_SDK_ROOT != '' }}
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    env:
+      HEXAGON_ARCH: ${{ inputs.arch || 'v68' }}
+      HEXAGON_TOOL_VER: ${{ inputs.tool_ver || 'auto' }}
+      SDK_URL: ${{ inputs.sdk_url || secrets.HEXAGON_SDK_URL }}
+      SDK_TOKEN: ${{ secrets.HEXAGON_SDK_TOKEN }}
+      SDK_CACHE_KEY: ${{ inputs.sdk_cache_key || '1' }}
+      HEXAGON_SDK_ROOT: ${{ vars.HEXAGON_SDK_ROOT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Hexagon SDK
+        if: ${{ env.HEXAGON_SDK_ROOT == '' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hexagon-sdk
+          key: hexagon-sdk-${{ env.SDK_CACHE_KEY }}-${{ env.HEXAGON_TOOL_VER }}
+
+      - name: Locate or download Hexagon SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="${HEXAGON_SDK_ROOT:-}"
+          work="$RUNNER_TEMP/hexagon-sdk"
+          mkdir -p "$work"
+
+          clang=""
+          if [ -n "$root" ]; then
+            echo "Using preinstalled SDK at $root"
+            clang="$(find "$root/tools/HEXAGON_Tools" -type f -name hexagon-clang -print -quit 2>/dev/null || true)"
+          else
+            # Cache hit?
+            clang="$(find "$work" -type f -name hexagon-clang -print -quit 2>/dev/null || true)"
+            if [ -z "$clang" ]; then
+              if [ -z "${SDK_URL:-}" ]; then
+                echo "::error::Hexagon SDK not found. Set the HEXAGON_SDK_URL secret, pass sdk_url, or set the HEXAGON_SDK_ROOT repository variable (self-hosted runner)."
+                exit 1
+              fi
+              archive="$RUNNER_TEMP/hexagon-sdk.download"
+              echo "Downloading SDK from $SDK_URL"
+              if [ -n "${SDK_TOKEN:-}" ]; then
+                curl -fL --retry 3 --retry-delay 5 -H "Authorization: Bearer $SDK_TOKEN" -o "$archive" "$SDK_URL"
+              else
+                curl -fL --retry 3 --retry-delay 5 -o "$archive" "$SDK_URL"
+              fi
+              case "$SDK_URL" in
+                *.zip) unzip -q "$archive" -d "$work" ;;
+                *.tar|*.tar.gz|*.tgz|*.tar.xz|*.txz) tar -xf "$archive" -C "$work" ;;
+                *) echo "::error::Unsupported archive type (use .zip/.tar/.tar.gz/.tgz/.tar.xz)"; exit 1 ;;
+              esac
+              rm -f "$archive"
+              clang="$(find "$work" -type f -name hexagon-clang -print -quit 2>/dev/null || true)"
+            fi
+            [ -n "$clang" ] || { echo "::error::hexagon-clang not found in the SDK archive"; exit 1; }
+            # <root>/tools/HEXAGON_Tools/<ver>/Tools/bin/hexagon-clang
+            ver_dir="$(dirname "$(dirname "$(dirname "$clang")")")"
+            root="$(dirname "$(dirname "$(dirname "$ver_dir")")")"
+          fi
+
+          if [ "$HEXAGON_TOOL_VER" = "auto" ]; then
+            [ -n "$clang" ] || clang="$(find "$root/tools/HEXAGON_Tools" -type f -name hexagon-clang -print -quit)"
+            ver="$(basename "$(dirname "$(dirname "$(dirname "$clang")")")")"
+          else
+            ver="$HEXAGON_TOOL_VER"
+            clang="$root/tools/HEXAGON_Tools/$ver/Tools/bin/hexagon-clang"
+          fi
+          [ -x "$clang" ] || { echo "::error::hexagon-clang not found: $clang"; exit 1; }
+
+          echo "HEXAGON_SDK_ROOT=$root" >> "$GITHUB_ENV"
+          echo "HEXAGON_TOOL_VER=$ver" >> "$GITHUB_ENV"
+          echo "Using $clang"
+          "$clang" --version || true
+
+      - name: Build libchat_runtime_hexagon.so
+        run: |
+          make -C hexagon \
+            HEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+            HEXAGON_TOOL_VER="$HEXAGON_TOOL_VER" \
+            HEXAGON_ARCH="$HEXAGON_ARCH"
+
+      - name: Verify ELF and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          so=hexagon/libchat_runtime_hexagon.so
+          file "$so"
+          file "$so" | grep -qi hexagon || {
+            echo "::error::$so is not a Hexagon ELF"; exit 1;
+          }
+
+          # Prefer the SDK's llvm-readelf: some GNU binutils builds cannot
+          # decode Hexagon machine headers.
+          readelf_bin="$(find "$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/$HEXAGON_TOOL_VER/Tools/bin" \
+            -maxdepth 1 -type f -name '*readelf*' -print -quit 2>/dev/null || true)"
+          [ -n "$readelf_bin" ] || readelf_bin="$(command -v readelf || true)"
+
+          if [ -n "$readelf_bin" ] && hdr="$("$readelf_bin" -h "$so" 2>/dev/null)"; then
+            echo "$hdr"
+            if echo "$hdr" | grep -qi hexagon; then
+              "$readelf_bin" --dyn-syms "$so" \
+                | grep -q chat_runtime_hexagon_skel_invoke \
+                || { echo "::error::DSP entry symbol chat_runtime_hexagon_skel_invoke is missing"; exit 1; }
+            else
+              echo "::warning::$readelf_bin did not report a Hexagon machine; skipping symbol check"
+            fi
+          else
+            echo "::warning::no readelf capable of hexagon; relying on 'file' output"
+          fi
+
+          cp "$so" "libchat_runtime_hexagon-$HEXAGON_ARCH.so"
+          sha256sum "libchat_runtime_hexagon-$HEXAGON_ARCH.so" \
+            | tee "libchat_runtime_hexagon-$HEXAGON_ARCH.so.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libchat_runtime_hexagon-${{ env.HEXAGON_ARCH }}
+          path: |
+            libchat_runtime_hexagon-${{ env.HEXAGON_ARCH }}.so
+            libchat_runtime_hexagon-${{ env.HEXAGON_ARCH }}.so.sha256
+          if-no-files-found: error
+          retention-days: 30
